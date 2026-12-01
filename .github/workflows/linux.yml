@@ -1,0 +1,32 @@
+name: Linux
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        distro: [debian:bookworm, debian:trixie, ubuntu:24.04]
+    container:
+      image: ${{ matrix.distro }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: apt-get update -qq && apt-get install -y python3
+      - name: Exercise binding and loopback validation
+        run: python3 -m unittest discover -s tests
+      - name: Install and remove the Debian package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 packaging/build.py test.deb
+          dpkg-deb --info test.deb
+          apt-get install -y ./test.deb
+          us122mkii --help
+          us122mkii-test --help
+          aplay -L >/dev/null
+          test -f /etc/alsa/conf.d/71-us122mkii.conf
+          find /usr/lib -name libasound_module_pcm_usb_stream.so | grep -q .
+          dpkg --purge tascam-us122mkii
+          test ! -e /usr/bin/us122mkii

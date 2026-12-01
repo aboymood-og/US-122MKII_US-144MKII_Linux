@@ -1,0 +1,7 @@
+[Unit]
+Description=Activate TASCAM US-122MKII on USB port %i
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/us122mkii activate --device %i

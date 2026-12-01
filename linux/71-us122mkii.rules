@@ -1,0 +1,2 @@
+# Select the duplex transport only for this model, when interface 1 appears.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTR{bInterfaceNumber}=="01", ATTRS{idVendor}=="0644", ATTRS{idProduct}=="8021", TAG+="systemd", ENV{SYSTEMD_WANTS}+="us122mkii@$id.service"
