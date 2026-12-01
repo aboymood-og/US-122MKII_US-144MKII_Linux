@@ -40,6 +40,17 @@ struct us122 {
 	bool suspended;
 };
 
+static inline bool us122_owns_endpoint(struct usb_interface *intf, struct usb_host_endpoint *ep)
+{
+	struct usb_host_interface *alt = intf->cur_altsetting;
+	int i;
+
+	for (i = 0; i < alt->desc.bNumEndpoints; i++)
+		if (&alt->endpoint[i] == ep)
+			return true;
+	return false;
+}
+
 int us122_midi_new(struct us122 *chip);
 void us122_midi_quiesce(struct us122 *chip);
 int us122_midi_resume(struct us122 *chip);

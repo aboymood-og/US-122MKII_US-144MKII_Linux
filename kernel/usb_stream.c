@@ -238,36 +238,6 @@ out:
 
 /*                             start                                  */
 
-static bool balance_check(struct usb_stream_kernel *sk, struct urb *urb)
-{
-	bool r;
-
-	if (unlikely(urb->status)) {
-		if (urb->status != -ESHUTDOWN && urb->status != -ENOENT)
-			dev_warn(&sk->dev->dev, "%s: status=%i\n", __func__,
-				 urb->status);
-		sk->s->state = usb_stream_xrun;
-		sk->xrun(sk);
-		return false;
-	}
-	r = sk->iso_frame_balance == 0;
-	if (!r)
-		sk->i_urb = urb;
-	return r;
-}
-
-static bool balance_playback(struct usb_stream_kernel *sk, struct urb *urb)
-{
-	sk->iso_frame_balance += urb->number_of_packets;
-	return balance_check(sk, urb);
-}
-
-static bool balance_capture(struct usb_stream_kernel *sk, struct urb *urb)
-{
-	sk->iso_frame_balance -= urb->number_of_packets;
-	return balance_check(sk, urb);
-}
-
 static void subs_set_complete(struct urb **urbs, void (*complete)(struct urb *))
 {
 	int u;
@@ -293,6 +263,8 @@ static int usb_stream_prepare_playback(struct usb_stream_kernel *sk,
 	for (; s->sync_packet < 0; ++p, ++s->sync_packet) {
 		struct urb *ii = sk->completed_inurb;
 
+		if (ii->number_of_packets + s->sync_packet < 0 || p >= sk->n_o_ps)
+			return -EINVAL;
 		id = ii->iso_frame_desc +
 			ii->number_of_packets + s->sync_packet;
 		l = id->actual_length;
@@ -386,58 +358,8 @@ static void stream_idle(struct usb_stream_kernel *sk,
 			struct urb *inurb, struct urb *outurb)
 {
 	struct usb_stream *s = sk->s;
-	int l, p;
-	int insize = s->idle_insize;
-	int urb_size = 0;
-
-	s->inpacket_split = s->next_inpacket_split;
-	s->inpacket_split_at = s->next_inpacket_split_at;
-	s->next_inpacket_split = -1;
-	s->next_inpacket_split_at = 0;
-
-	for (p = 0; p < inurb->number_of_packets; ++p) {
-		struct usb_iso_packet_descriptor *id = inurb->iso_frame_desc;
-
-		l = id[p].actual_length;
-		if (unlikely(l == 0 || l % s->cfg.frame_size || id[p].status)) {
-			dev_warn(&sk->dev->dev, "%s: underrun, status=%u\n",
-				 __func__, id[p].status);
-			goto err_out;
-		}
-		s->inpacket_head++;
-		s->inpacket_head %= s->inpackets;
-		if (s->inpacket_split == -1)
-			s->inpacket_split = s->inpacket_head;
-
-		s->inpacket[s->inpacket_head].offset =
-			id[p].offset + (inurb->transfer_buffer - (void *)s);
-		s->inpacket[s->inpacket_head].length = l;
-		if (insize + l > s->period_size &&
-		    s->next_inpacket_split == -1) {
-			s->next_inpacket_split = s->inpacket_head;
-			s->next_inpacket_split_at = s->period_size - insize;
-		}
-		insize += l;
-		urb_size += l;
-	}
-	s->idle_insize += urb_size - s->period_size;
-	if (s->idle_insize < 0) {
-		dev_warn(&sk->dev->dev, "%s error: %i\n", __func__,
-			 (s->idle_insize)/(int)s->cfg.frame_size);
-		goto err_out;
-	}
-	s->insize_done += urb_size;
-
-	l = s->idle_outsize;
-	s->outpacket[0].offset = (sk->idle_outurb->transfer_buffer -
-				  sk->write_page) - l;
-
 	if (usb_stream_prepare_playback(sk, inurb) < 0)
 		goto err_out;
-
-	s->outpacket[0].length = sk->idle_outurb->transfer_buffer_length + l;
-	s->outpacket[1].offset = sk->completed_outurb->transfer_buffer -
-		sk->write_page;
 
 	sk->transfer(sk, inurb, sk->idle_outurb);
 	if (submit_urbs(sk, inurb, outurb) < 0)
@@ -450,22 +372,6 @@ err_out:
 	s->state = usb_stream_xrun;
 	sk->xrun(sk);
 	wake_up_all(&sk->sleep);
-}
-
-static void i_capture_idle(struct urb *urb)
-{
-	struct usb_stream_kernel *sk = urb->context;
-
-	if (balance_capture(sk, urb))
-		stream_idle(sk, urb, sk->i_urb);
-}
-
-static void i_playback_idle(struct urb *urb)
-{
-	struct usb_stream_kernel *sk = urb->context;
-
-	if (balance_playback(sk, urb))
-		stream_idle(sk, sk->i_urb, urb);
 }
 
 static void stream_start(struct usb_stream_kernel *sk,
@@ -509,24 +415,6 @@ static void stream_start(struct usb_stream_kernel *sk,
 				 __func__,
 				 s->idle_insize, urb_size, s->period_size);
 			return;
-		} else if (s->idle_insize == 0) {
-			s->next_inpacket_split =
-				(s->inpacket_head + 1) % s->inpackets;
-			s->next_inpacket_split_at = 0;
-		} else {
-			unsigned int split = s->inpacket_head;
-
-			l = s->idle_insize;
-			while (l > s->inpacket[split].length) {
-				l -= s->inpacket[split].length;
-				if (split == 0)
-					split = s->inpackets - 1;
-				else
-					split--;
-			}
-			s->next_inpacket_split = split;
-			s->next_inpacket_split_at =
-				s->inpacket[split].length - l;
 		}
 
 		s->insize_done += urb_size;
@@ -547,69 +435,67 @@ static void stream_start(struct usb_stream_kernel *sk,
 	}
 }
 
-static void i_capture_start(struct urb *urb)
-{
-	struct usb_iso_packet_descriptor *id = urb->iso_frame_desc;
-	struct usb_stream_kernel *sk = urb->context;
-	struct usb_stream *s = sk->s;
-	int p;
-	int empty = 0;
-
-	if (urb->status) {
-		dev_warn(&sk->dev->dev, "%s: status=%i\n", __func__, urb->status);
-		return;
-	}
-
-	for (p = 0; p < urb->number_of_packets; ++p) {
-		int l = id[p].actual_length;
-
-		if (l < s->cfg.frame_size) {
-			++empty;
-			if (s->state >= usb_stream_sync0) {
-				dev_warn(&sk->dev->dev, "%s: length %i\n", __func__, l);
-				return;
-			}
-		}
-		s->inpacket_head++;
-		s->inpacket_head %= s->inpackets;
-		s->inpacket[s->inpacket_head].offset =
-			id[p].offset + (urb->transfer_buffer - (void *)s);
-		s->inpacket[s->inpacket_head].length = l;
-	}
-	if (!empty && s->state < usb_stream_sync1)
-		++s->state;
-
-	if (balance_capture(sk, urb))
-		stream_start(sk, urb, sk->i_urb);
-}
-
-static void i_playback_start(struct urb *urb)
-{
-	struct usb_stream_kernel *sk = urb->context;
-
-	if (balance_playback(sk, urb))
-		stream_start(sk, sk->i_urb, urb);
-}
-
-/* One capture and one playback completion jointly advance the USB clock. */
+/* Completion order across the two endpoints can differ. Match the actual
+ * input/output URB pair before advancing the four-slot submission ring. */
 static void stream_complete(struct urb *urb)
 {
 	struct usb_stream_kernel *sk = urb->context;
+	bool input = usb_pipein(urb->pipe);
+	struct urb **queue = input ? sk->inurb : sk->outurb;
 	unsigned long flags;
+	unsigned int i;
 
 	spin_lock_irqsave(&sk->lock, flags);
-	if (sk->accept && sk->s->state != usb_stream_xrun) {
+	if (!sk->accept || sk->s->state == usb_stream_xrun)
+		goto unlock;
+	if (urb->status || urb->error_count)
+		goto fault;
+	for (i = 0; i < USB_STREAM_NURBS; i++)
+		if (queue[i] == urb)
+			break;
+	if (WARN_ON_ONCE(i == USB_STREAM_NURBS))
+		goto fault;
+	if (input)
+		sk->input_done |= BIT(i);
+	else
+		sk->output_done |= BIT(i);
+
+	while ((sk->input_done & sk->output_done) & BIT(sk->next_pair)) {
+		unsigned int slot = sk->next_pair;
+		struct urb *in = sk->inurb[slot], *out = sk->outurb[slot];
+		bool empty = false;
+		int p;
+
+		sk->input_done &= ~BIT(slot);
+		sk->output_done &= ~BIT(slot);
+		sk->next_pair = (slot + 1) % USB_STREAM_NURBS;
+		for (p = 0; p < in->number_of_packets; p++) {
+			struct usb_iso_packet_descriptor *packet = &in->iso_frame_desc[p];
+
+			if (packet->status || packet->actual_length > packet->length ||
+			    packet->actual_length % sk->s->cfg.frame_size)
+				goto fault;
+			if (!packet->actual_length)
+				empty = true;
+		}
 		if (sk->s->state == usb_stream_ready) {
-			if (usb_pipein(urb->pipe))
-				i_capture_idle(urb);
-			else
-				i_playback_idle(urb);
-		} else if (usb_pipein(urb->pipe)) {
-			i_capture_start(urb);
+			if (empty)
+				goto fault;
+			stream_idle(sk, in, out);
+			if (sk->s->state == usb_stream_xrun)
+				break;
 		} else {
-			i_playback_start(urb);
+			if (!empty && sk->s->state < usb_stream_sync1)
+				++sk->s->state;
+			stream_start(sk, in, out);
 		}
 	}
+	goto unlock;
+fault:
+	sk->s->state = usb_stream_xrun;
+	sk->xrun(sk);
+	wake_up_all(&sk->sleep);
+unlock:
 	spin_unlock_irqrestore(&sk->lock, flags);
 }
 
@@ -639,7 +525,9 @@ dotry:
 	s->idle_outsize = 0;
 	s->sync_packet = -1;
 	s->inpacket_head = -1;
-	sk->iso_frame_balance = 0;
+	sk->input_done = 0;
+	sk->output_done = 0;
+	sk->next_pair = 0;
 	++try;
 	for (u = 0; u < 2; u++) {
 		struct urb *inurb = sk->inurb[u];

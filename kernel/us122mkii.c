@@ -238,7 +238,8 @@ static int configure_usb(struct us122 *chip)
 		return err;
 	in = dev->ep_in[1];
 	out = dev->ep_out[2];
-	if (!in || !out || !usb_endpoint_is_isoc_in(&in->desc) ||
+	if (!us122_owns_endpoint(chip->intf, in) || !us122_owns_endpoint(chip->intf, out) ||
+	    !usb_endpoint_is_isoc_in(&in->desc) ||
 	    !usb_endpoint_is_isoc_out(&out->desc) ||
 	    in->desc.bInterval != 1 || out->desc.bInterval != 1)
 		return -ENXIO;

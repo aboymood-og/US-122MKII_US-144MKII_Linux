@@ -25,9 +25,9 @@ struct usb_stream_kernel {
 	struct urb *outurb[USB_STREAM_NURBS];
 	struct urb *idle_outurb;
 	struct urb *completed_outurb;
-	struct urb *i_urb;
-
-	int iso_frame_balance;
+	unsigned int input_done;
+	unsigned int output_done;
+	unsigned int next_pair;
 
 	wait_queue_head_t sleep;
 

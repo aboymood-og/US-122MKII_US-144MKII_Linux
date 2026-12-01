@@ -131,6 +131,10 @@ int us122_midi_new(struct us122 *chip)
 	int size, err;
 
 	INIT_WORK(&chip->midi.output_work, send_work);
+	/* The stock MKII quirk registers MIDI on interface 1, alternate 1.
+	 * Check ownership here before submitting traffic to these addresses. */
+	if (!us122_owns_endpoint(chip->intf, in) || !us122_owns_endpoint(chip->intf, out))
+		return -ENXIO;
 	if (!in || !out ||
 	    !(usb_endpoint_is_bulk_in(&in->desc) || usb_endpoint_is_int_in(&in->desc)) ||
 	    !(usb_endpoint_is_bulk_out(&out->desc) || usb_endpoint_is_int_out(&out->desc)))
