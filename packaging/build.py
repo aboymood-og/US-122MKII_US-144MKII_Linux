@@ -3,7 +3,7 @@
 import argparse
 import gzip
 import io
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,13 +21,25 @@ FILES = {
 
 def tarball(files):
     buf = io.BytesIO()
+    directories = set()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for path, data, mode in files:
+            for parent in reversed(PurePosixPath(path).parents):
+                if str(parent) == "." or parent in directories:
+                    continue
+                directory = tarfile.TarInfo("./" + str(parent))
+                directory.type = tarfile.DIRTYPE
+                directory.mode = 0o755
+                tar.addfile(directory)
+                directories.add(parent)
             item = tarfile.TarInfo("./" + path)
             item.size = len(data)
             item.mode = mode
             tar.addfile(item, io.BytesIO(data))
-    return gzip.compress(buf.getvalue(), mtime=0)
+    compressed = io.BytesIO()
+    with gzip.GzipFile(fileobj=compressed, mode="wb", mtime=0, compresslevel=9) as gz:
+        gz.write(buf.getvalue())
+    return compressed.getvalue()
 
 
 def build(destination):

@@ -6,6 +6,7 @@ jobs:
   package:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         distro: [debian:bookworm, debian:trixie, ubuntu:24.04]
     container:
@@ -22,7 +23,10 @@ jobs:
           set -euo pipefail
           python3 packaging/build.py test.deb
           dpkg-deb --info test.deb
-          apt-get install -y ./test.deb
+          dpkg-deb -x test.deb rebuilt
+          dpkg-deb -x dist/tascam-us122mkii_0.1.0_all.deb distributed
+          diff -r rebuilt distributed
+          apt-get install -y ./dist/tascam-us122mkii_0.1.0_all.deb
           us122mkii --help
           us122mkii-test --help
           aplay -L >/dev/null
