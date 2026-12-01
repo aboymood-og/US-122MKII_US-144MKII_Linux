@@ -18,7 +18,7 @@ struct fixture {
 	struct usb_stream_kernel sk;
 	struct usb_device dev;
 	struct usb_host_endpoint in, out;
-	unsigned int callbacks, faults;
+	unsigned int callbacks, faults, out_bytes;
 	int err;
 };
 
@@ -34,6 +34,7 @@ static void check_data(struct usb_stream_kernel *sk, struct urb *in, struct urb 
 	for (p = 0; p < out->number_of_packets; p++)
 		if (out->iso_frame_desc[p].length != in->iso_frame_desc[p].actual_length)
 			f->err = -EINVAL;
+	f->out_bytes += out->transfer_buffer_length;
 }
 
 static void note_fault(struct usb_stream_kernel *sk)
@@ -44,10 +45,10 @@ static void note_fault(struct usb_stream_kernel *sk)
 static int exercise(struct fixture *f, unsigned int rate, enum usb_device_speed speed)
 {
 	struct usb_stream_kernel *sk = &f->sk;
-	unsigned int frames = speed == USB_SPEED_HIGH ? 120 : 144;
-	unsigned int packet = rate / (speed == USB_SPEED_HIGH ? 8000 : 1000) * 6;
-	unsigned int round, first, second;
-	int slot, p;
+	unsigned int ticks = speed == USB_SPEED_HIGH ? 8000 : 1000;
+	unsigned int packet = DIV_ROUND_UP(rate, ticks) * 6;
+	unsigned int round, first, second, batches, phase = 0, nominal_bytes = 0;
+	int slot, p, err;
 
 	f->dev.speed = speed;
 	f->dev.ep_in[1] = &f->in;
@@ -61,22 +62,31 @@ static int exercise(struct fixture *f, unsigned int rate, enum usb_device_speed 
 	sk->xrun = note_fault;
 	spin_lock_init(&sk->lock);
 	init_waitqueue_head(&sk->sleep);
-	if (!usb_stream_new(sk, &f->dev, 1, 2, rate, packet, frames, 6))
-		return -ENOMEM;
+	err = usb_stream_new(sk, rate, packet, 128, 6);
+	if (err)
+		return err;
 	sk->accept = true;
-	sk->s->state = usb_stream_ready;
+	sk->state = usb_stream_ready;
 	sk->completed_inurb = sk->inurb[3];
 	sk->completed_outurb = sk->outurb[3];
 	sk->idle_inurb = sk->inurb[2];
 	sk->idle_outurb = sk->outurb[2];
-	for (slot = 0; slot < 4; slot++) {
-		sk->inurb[slot]->number_of_packets = frames * 6 / packet;
-		for (p = 0; p < sk->inurb[slot]->number_of_packets; p++)
-			sk->inurb[slot]->iso_frame_desc[p].actual_length = packet;
-	}
-	for (round = 0; round < 16; round++) {
+	batches = ticks / sk->n_o_ps;
+	for (round = 0; round < batches / 2; round++) {
 		first = (2 * round) % 4;
 		second = first + 1;
+		for (slot = first; slot <= second; slot++) {
+			playback_prep_freqn(sk, sk->outurb[slot]);
+			nominal_bytes += sk->outurb[slot]->transfer_buffer_length;
+			for (p = 0; p < sk->n_o_ps; p++) {
+				unsigned int len;
+
+				phase += rate;
+				len = (phase / ticks) * 6;
+				phase %= ticks;
+				sk->inurb[slot]->iso_frame_desc[p].actual_length = len;
+			}
+		}
 		if (round % 2) {
 			stream_complete(sk->outurb[first]);
 			stream_complete(sk->outurb[second]);
@@ -89,12 +99,13 @@ static int exercise(struct fixture *f, unsigned int rate, enum usb_device_speed 
 			stream_complete(sk->outurb[second]);
 		}
 	}
-	if (f->callbacks != 32 || f->faults)
+	if (f->callbacks != batches || f->faults || nominal_bytes != rate * 6 ||
+	    f->out_bytes != rate * 6)
 		f->err = -EINVAL;
 	sk->inurb[0]->status = -ESHUTDOWN;
 	stream_complete(sk->inurb[0]);
 	stream_complete(sk->outurb[0]);
-	if (f->faults != 1 || f->callbacks != 32)
+	if (f->faults != 1 || f->callbacks != batches)
 		f->err = -EINVAL;
 	usb_stream_free(sk);
 	return f->err;
@@ -102,7 +113,7 @@ static int exercise(struct fixture *f, unsigned int rate, enum usb_device_speed 
 
 static int __init clock_test_init(void)
 {
-	static const unsigned int rates[] = { 48000, 96000, 48000 };
+	static const unsigned int rates[] = { 44100, 48000, 88200, 96000, 44100, 48000 };
 	int i, err;
 
 	for (i = 0; i < ARRAY_SIZE(rates); i++) {
@@ -110,7 +121,7 @@ static int __init clock_test_init(void)
 
 		if (!f)
 			return -ENOMEM;
-		err = exercise(f, rates[i], i == 2 ? USB_SPEED_FULL : USB_SPEED_HIGH);
+		err = exercise(f, rates[i], i >= 4 ? USB_SPEED_FULL : USB_SPEED_HIGH);
 		kfree(f);
 		if (err)
 			return err;

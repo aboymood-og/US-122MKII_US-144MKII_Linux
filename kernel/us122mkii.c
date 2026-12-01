@@ -96,7 +96,7 @@ static int start_clock(struct us122 *chip, unsigned int rate)
 	u8 freq[] = { rate, rate >> 8, rate >> 16 };
 	int err;
 
-	if (chip->clock.s && rate == chip->rate && !READ_ONCE(chip->fault))
+	if (chip->clock.inurb[0] && rate == chip->rate && !READ_ONCE(chip->fault))
 		return 0;
 	stop_clock(chip);
 	size = min(usb_maxpacket(dev, usb_rcvisocpipe(dev, 1)),
@@ -107,8 +107,9 @@ static int start_clock(struct us122 *chip, unsigned int rate)
 				   0x0100, 0x81, freq, sizeof(freq), 1000, GFP_KERNEL);
 	if (err)
 		return err;
-	if (!usb_stream_new(&chip->clock, dev, 1, 2, rate, size, CLOCK_PERIOD, FRAME))
-		return -ENOMEM;
+	err = usb_stream_new(&chip->clock, rate, size, CLOCK_PERIOD, FRAME);
+	if (err)
+		return err;
 	WRITE_ONCE(chip->fault, false);
 	err = usb_stream_start(&chip->clock);
 	if (err) {

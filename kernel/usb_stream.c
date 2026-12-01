@@ -4,130 +4,66 @@
  */
 
 #include <linux/usb.h>
-#include <linux/gfp.h>
+#include <linux/slab.h>
 #include <linux/delay.h>
 
 #include "usb_stream.h"
 
 /*                             setup                                  */
 
-static unsigned int usb_stream_next_packet_size(struct usb_stream_kernel *sk)
-{
-	struct usb_stream *s = sk->s;
-
-	sk->out_phase_peeked = (sk->out_phase & 0xffff) + sk->freqn;
-	return (sk->out_phase_peeked >> 16) * s->cfg.frame_size;
-}
-
+/* During clock acquisition OUT carries silence at the nominal rate. Once
+ * capture is stable, the actual IN lengths pace OUT, including fractional rates. */
 static void playback_prep_freqn(struct usb_stream_kernel *sk, struct urb *urb)
 {
-	struct usb_stream *s = sk->s;
-	int pack, lb = 0;
+	unsigned int ticks = sk->dev->speed == USB_SPEED_HIGH ? 8000 : 1000;
+	unsigned int p, used = 0;
 
-	for (pack = 0; pack < sk->n_o_ps; pack++) {
-		int l = usb_stream_next_packet_size(sk);
+	urb->number_of_packets = sk->n_o_ps;
+	for (p = 0; p < sk->n_o_ps; p++) {
+		struct usb_iso_packet_descriptor *packet = &urb->iso_frame_desc[p];
 
-		if (s->idle_outsize + lb + l > s->period_size)
-			goto check;
-
-		sk->out_phase = sk->out_phase_peeked;
-		urb->iso_frame_desc[pack].offset = lb;
-		urb->iso_frame_desc[pack].length = l;
-		lb += l;
+		sk->out_phase += sk->sample_rate;
+		packet->offset = used;
+		packet->length = (sk->out_phase / ticks) * sk->frame_size;
+		sk->out_phase %= ticks;
+		used += packet->length;
 	}
-
-check:
-	urb->number_of_packets = pack;
-	urb->transfer_buffer_length = lb;
-	s->idle_outsize += lb - s->period_size;
+	urb->transfer_buffer_length = used;
 }
 
-static int init_pipe_urbs(struct usb_stream_kernel *sk,
-			  unsigned int use_packsize,
-			  struct urb **urbs, char *transfer,
-			  struct usb_device *dev, int pipe)
+static int alloc_pipe(struct usb_stream_kernel *sk, struct urb **urbs,
+		      unsigned int pipe, unsigned int maxpacket)
 {
-	int u, p;
-	int maxpacket = use_packsize ?
-		use_packsize : usb_maxpacket(dev, pipe);
-	int transfer_length = maxpacket * sk->n_o_ps;
+	int i, p;
 
-	for (u = 0; u < USB_STREAM_NURBS;
-	     ++u, transfer += transfer_length) {
-		struct urb *urb = urbs[u];
-		struct usb_iso_packet_descriptor *desc;
+	for (i = 0; i < USB_STREAM_NURBS; i++) {
+		struct urb *urb = usb_alloc_urb(sk->n_o_ps, GFP_KERNEL);
 
-		urb->transfer_buffer = transfer;
-		urb->dev = dev;
+		if (!urb)
+			return -ENOMEM;
+		urbs[i] = urb;
+		urb->dev = sk->dev;
 		urb->pipe = pipe;
-		urb->number_of_packets = sk->n_o_ps;
-		urb->context = sk;
 		urb->interval = 1;
-		if (usb_pipeout(pipe))
-			continue;
+		urb->context = sk;
+		urb->number_of_packets = sk->n_o_ps;
+		urb->transfer_buffer_length = maxpacket * sk->n_o_ps;
+		urb->transfer_buffer = kzalloc(urb->transfer_buffer_length, GFP_KERNEL);
+		if (!urb->transfer_buffer)
+			return -ENOMEM;
+		urb->transfer_flags = URB_FREE_BUFFER;
 		if (usb_urb_ep_type_check(urb))
 			return -EINVAL;
-
-		urb->transfer_buffer_length = transfer_length;
-		desc = urb->iso_frame_desc;
-		desc->offset = 0;
-		desc->length = maxpacket;
-		for (p = 1; p < sk->n_o_ps; ++p) {
-			desc[p].offset = desc[p - 1].offset + maxpacket;
-			desc[p].length = maxpacket;
+		for (p = 0; p < sk->n_o_ps; p++) {
+			urb->iso_frame_desc[p].offset = p * maxpacket;
+			urb->iso_frame_desc[p].length = maxpacket;
 		}
 	}
-
 	return 0;
-}
-
-static int init_urbs(struct usb_stream_kernel *sk, unsigned int use_packsize,
-		     struct usb_device *dev, int in_pipe, int out_pipe)
-{
-	struct usb_stream	*s = sk->s;
-	char			*indata =
-		(char *)s + sizeof(*s) + sizeof(struct usb_stream_packet) * s->inpackets;
-	int			u;
-
-	for (u = 0; u < USB_STREAM_NURBS; ++u) {
-		sk->inurb[u] = usb_alloc_urb(sk->n_o_ps, GFP_KERNEL);
-		if (!sk->inurb[u])
-			return -ENOMEM;
-
-		sk->outurb[u] = usb_alloc_urb(sk->n_o_ps, GFP_KERNEL);
-		if (!sk->outurb[u])
-			return -ENOMEM;
-	}
-
-	if (init_pipe_urbs(sk, use_packsize, sk->inurb, indata, dev, in_pipe) ||
-	    init_pipe_urbs(sk, use_packsize, sk->outurb, sk->write_page, dev,
-			   out_pipe))
-		return -EINVAL;
-
-	return 0;
-}
-
-/*
- * convert a sampling rate into our full speed format (fs/1000 in Q16.16)
- * this will overflow at approx 524 kHz
- */
-static inline unsigned int get_usb_full_speed_rate(unsigned int rate)
-{
-	return ((rate << 13) + 62) / 125;
-}
-
-/*
- * convert a sampling rate into USB high speed format (fs/8000 in Q16.16)
- * this will overflow at approx 4 MHz
- */
-static inline unsigned int get_usb_high_speed_rate(unsigned int rate)
-{
-	return ((rate << 10) + 62) / 125;
 }
 
 void usb_stream_free(struct usb_stream_kernel *sk)
 {
-	struct usb_stream *s;
 	unsigned int u;
 
 	for (u = 0; u < USB_STREAM_NURBS; ++u) {
@@ -136,104 +72,26 @@ void usb_stream_free(struct usb_stream_kernel *sk)
 		usb_free_urb(sk->outurb[u]);
 		sk->outurb[u] = NULL;
 	}
-
-	s = sk->s;
-	if (!s)
-		return;
-
-	if (sk->write_page) {
-		free_pages_exact(sk->write_page, s->write_size);
-		sk->write_page = NULL;
-	}
-
-	free_pages_exact(s, s->read_size);
-	sk->s = NULL;
 }
 
-struct usb_stream *usb_stream_new(struct usb_stream_kernel *sk,
-				  struct usb_device *dev,
-				  unsigned int in_endpoint,
-				  unsigned int out_endpoint,
-				  unsigned int sample_rate,
-				  unsigned int use_packsize,
-				  unsigned int period_frames,
-				  unsigned int frame_size)
+int usb_stream_new(struct usb_stream_kernel *sk, unsigned int rate,
+		   unsigned int maxpacket, unsigned int period_frames, unsigned int frame_size)
 {
-	int packets, max_packsize;
-	int in_pipe, out_pipe;
-	int read_size = sizeof(struct usb_stream);
-	int write_size;
-	int usb_frames = dev->speed == USB_SPEED_HIGH ? 8000 : 1000;
+	unsigned int ticks = sk->dev->speed == USB_SPEED_HIGH ? 8000 : 1000;
+	int err;
 
-	in_pipe = usb_rcvisocpipe(dev, in_endpoint);
-	out_pipe = usb_sndisocpipe(dev, out_endpoint);
-
-	max_packsize = use_packsize ?
-		use_packsize : usb_maxpacket(dev, in_pipe);
-
-	/*
-		t_period = period_frames / sample_rate
-		iso_packs = t_period / t_iso_frame
-			= (period_frames / sample_rate) * (1 / t_iso_frame)
-	*/
-
-	packets = period_frames * usb_frames / sample_rate + 1;
-
-	if (dev->speed == USB_SPEED_HIGH)
-		packets = (packets + 7) & ~7;
-
-	read_size += packets * USB_STREAM_URBDEPTH *
-		(max_packsize + sizeof(struct usb_stream_packet));
-
-	max_packsize = usb_maxpacket(dev, out_pipe);
-	write_size = max_packsize * packets * USB_STREAM_URBDEPTH;
-
-	if (read_size >= 256*PAGE_SIZE || write_size >= 256*PAGE_SIZE) {
-		dev_warn(&dev->dev, "%s: a size exceeds 128*PAGE_SIZE\n", __func__);
-		goto out;
-	}
-
-	sk->s = alloc_pages_exact(read_size,
-				  GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
-	if (!sk->s) {
-		dev_warn(&dev->dev, "us122l: couldn't allocate read buffer\n");
-		goto out;
-	}
-	sk->s->cfg.version = USB_STREAM_INTERFACE_VERSION;
-
-	sk->s->read_size = read_size;
-
-	sk->s->cfg.sample_rate = sample_rate;
-	sk->s->cfg.frame_size = frame_size;
-	sk->n_o_ps = packets;
-	sk->s->inpackets = packets * USB_STREAM_URBDEPTH;
-	sk->s->cfg.period_frames = period_frames;
-	sk->s->period_size = frame_size * period_frames;
-
-	sk->s->write_size = write_size;
-
-	sk->write_page = alloc_pages_exact(write_size,
-					   GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
-	if (!sk->write_page) {
-		dev_warn(&dev->dev, "us122l: couldn't allocate write buffer\n");
+	sk->n_o_ps = period_frames * ticks / rate;
+	if (sk->dev->speed == USB_SPEED_HIGH)
+		sk->n_o_ps = max(8U, sk->n_o_ps & ~7U);
+	sk->sample_rate = rate;
+	sk->frame_size = frame_size;
+	sk->state = usb_stream_stopped;
+	err = alloc_pipe(sk, sk->inurb, usb_rcvisocpipe(sk->dev, 1), maxpacket);
+	if (!err)
+		err = alloc_pipe(sk, sk->outurb, usb_sndisocpipe(sk->dev, 2), maxpacket);
+	if (err)
 		usb_stream_free(sk);
-		return NULL;
-	}
-
-	/* calculate the frequency in 16.16 format */
-	if (dev->speed == USB_SPEED_FULL)
-		sk->freqn = get_usb_full_speed_rate(sample_rate);
-	else
-		sk->freqn = get_usb_high_speed_rate(sample_rate);
-
-	if (init_urbs(sk, use_packsize, dev, in_pipe, out_pipe) < 0) {
-		usb_stream_free(sk);
-		return NULL;
-	}
-
-	sk->s->state = usb_stream_stopped;
-out:
-	return sk->s;
+	return err;
 }
 
 /*                             start                                  */
@@ -249,69 +107,20 @@ static void subs_set_complete(struct urb **urbs, void (*complete)(struct urb *))
 	}
 }
 
-static int usb_stream_prepare_playback(struct usb_stream_kernel *sk,
-		struct urb *inurb)
+static void playback_from_capture(struct usb_stream_kernel *sk, struct urb *inurb)
 {
-	struct usb_stream *s = sk->s;
-	struct urb *io;
-	struct usb_iso_packet_descriptor *id, *od;
-	int p = 0, lb = 0, l = 0;
+	struct urb *out = sk->idle_outurb;
+	unsigned int p, used = 0;
 
-	io = sk->idle_outurb;
-	od = io->iso_frame_desc;
+	out->number_of_packets = inurb->number_of_packets;
+	for (p = 0; p < inurb->number_of_packets; p++) {
+		struct usb_iso_packet_descriptor *dst = &out->iso_frame_desc[p];
 
-	for (; s->sync_packet < 0; ++p, ++s->sync_packet) {
-		struct urb *ii = sk->completed_inurb;
-
-		if (ii->number_of_packets + s->sync_packet < 0 || p >= sk->n_o_ps)
-			return -EINVAL;
-		id = ii->iso_frame_desc +
-			ii->number_of_packets + s->sync_packet;
-		l = id->actual_length;
-
-		od[p].length = l;
-		od[p].offset = lb;
-		lb += l;
+		dst->offset = used;
+		dst->length = inurb->iso_frame_desc[p].actual_length;
+		used += dst->length;
 	}
-
-	for (;
-	     s->sync_packet < inurb->number_of_packets && p < sk->n_o_ps;
-	     ++p, ++s->sync_packet) {
-		l = inurb->iso_frame_desc[s->sync_packet].actual_length;
-
-		if (s->idle_outsize + lb + l > s->period_size)
-			goto check_ok;
-
-		od[p].length = l;
-		od[p].offset = lb;
-		lb += l;
-	}
-
-check_ok:
-	s->sync_packet -= inurb->number_of_packets;
-	if (unlikely(s->sync_packet < -2 || s->sync_packet > 0)) {
-		dev_warn(&sk->dev->dev,
-			 "%s: invalid sync_packet = %i; p=%i nop=%i %i %x %x %x > %x\n",
-			 __func__,
-			 s->sync_packet, p, inurb->number_of_packets,
-			 s->idle_outsize + lb + l,
-			 s->idle_outsize, lb,  l,
-			 s->period_size);
-		return -1;
-	}
-	if (unlikely(lb % s->cfg.frame_size)) {
-		dev_warn(&sk->dev->dev, "%s: invalid outsize = %i\n",
-			 __func__, lb);
-		return -1;
-	}
-	s->idle_outsize += lb - s->period_size;
-	io->number_of_packets = p;
-	io->transfer_buffer_length = lb;
-	if (s->idle_outsize <= 0)
-		return 0;
-
-	dev_warn(&sk->dev->dev, "%s: idle=%i\n", __func__, s->idle_outsize);
-	return -1;
+	out->transfer_buffer_length = used;
 }
 
 static void prepare_inurb(int number_of_packets, struct urb *iu)
@@ -354,87 +163,6 @@ report_failure:
 	return err;
 }
 
-static void stream_idle(struct usb_stream_kernel *sk,
-			struct urb *inurb, struct urb *outurb)
-{
-	struct usb_stream *s = sk->s;
-	if (usb_stream_prepare_playback(sk, inurb) < 0)
-		goto err_out;
-
-	sk->transfer(sk, inurb, sk->idle_outurb);
-	if (submit_urbs(sk, inurb, outurb) < 0)
-		goto err_out;
-
-	s->periods_done++;
-	wake_up_all(&sk->sleep);
-	return;
-err_out:
-	s->state = usb_stream_xrun;
-	sk->xrun(sk);
-	wake_up_all(&sk->sleep);
-}
-
-static void stream_start(struct usb_stream_kernel *sk,
-			 struct urb *inurb, struct urb *outurb)
-{
-	struct usb_stream *s = sk->s;
-
-	if (s->state >= usb_stream_sync1) {
-		int l, p, max_diff, max_diff_0;
-		int urb_size = 0;
-		unsigned int frames_per_packet, min_frames = 0;
-
-		frames_per_packet = (s->period_size - s->idle_insize);
-		frames_per_packet <<= 8;
-		frames_per_packet /=
-			s->cfg.frame_size * inurb->number_of_packets;
-		frames_per_packet++;
-
-		max_diff_0 = s->cfg.frame_size;
-		if (s->cfg.period_frames >= 256)
-			max_diff_0 <<= 1;
-		if (s->cfg.period_frames >= 1024)
-			max_diff_0 <<= 1;
-		max_diff = max_diff_0;
-		for (p = 0; p < inurb->number_of_packets; ++p) {
-			int diff;
-
-			l = inurb->iso_frame_desc[p].actual_length;
-			urb_size += l;
-
-			min_frames += frames_per_packet;
-			diff = urb_size -
-				(min_frames >> 8) * s->cfg.frame_size;
-			if (diff < max_diff)
-				max_diff = diff;
-		}
-		s->idle_insize -= max_diff - max_diff_0;
-		s->idle_insize += urb_size - s->period_size;
-		if (s->idle_insize < 0) {
-			dev_warn(&sk->dev->dev, "%s idle_insize: %i %i %i\n",
-				 __func__,
-				 s->idle_insize, urb_size, s->period_size);
-			return;
-		}
-
-		s->insize_done += urb_size;
-
-		if (usb_stream_prepare_playback(sk, inurb) < 0)
-			return;
-
-	} else
-		playback_prep_freqn(sk, sk->idle_outurb);
-
-	if (submit_urbs(sk, inurb, outurb) < 0)
-		return;
-
-	if (s->state == usb_stream_sync1 && s->insize_done > 360000) {
-		/* just guesswork                            ^^^^^^ */
-		s->state = usb_stream_ready;
-		wake_up_all(&sk->sleep);
-	}
-}
-
 /* Completion order across the two endpoints can differ. Match the actual
  * input/output URB pair before advancing the four-slot submission ring. */
 static void stream_complete(struct urb *urb)
@@ -446,7 +174,7 @@ static void stream_complete(struct urb *urb)
 	unsigned int i;
 
 	spin_lock_irqsave(&sk->lock, flags);
-	if (!sk->accept || sk->s->state == usb_stream_xrun)
+	if (!sk->accept || sk->state == usb_stream_xrun)
 		goto unlock;
 	if (urb->status || urb->error_count)
 		goto fault;
@@ -473,26 +201,35 @@ static void stream_complete(struct urb *urb)
 			struct usb_iso_packet_descriptor *packet = &in->iso_frame_desc[p];
 
 			if (packet->status || packet->actual_length > packet->length ||
-			    packet->actual_length % sk->s->cfg.frame_size)
+			    packet->actual_length % sk->frame_size)
 				goto fault;
 			if (!packet->actual_length)
 				empty = true;
 		}
-		if (sk->s->state == usb_stream_ready) {
-			if (empty)
+		if (empty) {
+			if (sk->state == usb_stream_ready)
 				goto fault;
-			stream_idle(sk, in, out);
-			if (sk->s->state == usb_stream_xrun)
-				break;
+			sk->sync_bytes = 0;
+			playback_prep_freqn(sk, sk->idle_outurb);
 		} else {
-			if (!empty && sk->s->state < usb_stream_sync1)
-				++sk->s->state;
-			stream_start(sk, in, out);
+			playback_from_capture(sk, in);
+			if (sk->state == usb_stream_ready) {
+				sk->transfer(sk, in, sk->idle_outurb);
+			} else {
+				/* Retain the initial clock-settling window of snd-usb-us122l. */
+				sk->sync_bytes += sk->idle_outurb->transfer_buffer_length;
+				if (sk->sync_bytes > 360000) {
+					sk->state = usb_stream_ready;
+					wake_up_all(&sk->sleep);
+				}
+			}
 		}
+		if (submit_urbs(sk, in, out))
+			goto fault;
 	}
 	goto unlock;
 fault:
-	sk->s->state = usb_stream_xrun;
+	sk->state = usb_stream_xrun;
 	sk->xrun(sk);
 	wake_up_all(&sk->sleep);
 unlock:
@@ -501,17 +238,15 @@ unlock:
 
 int usb_stream_start(struct usb_stream_kernel *sk)
 {
-	struct usb_stream *s = sk->s;
 	unsigned long flags;
 	int u, err;
 	int try = 0;
 
-	if (s->state != usb_stream_stopped)
+	if (sk->state != usb_stream_stopped)
 		return -EAGAIN;
 
 	subs_set_complete(sk->inurb, stream_complete);
 	subs_set_complete(sk->outurb, stream_complete);
-	memset(sk->write_page, 0, s->write_size);
 dotry:
 	spin_lock_irqsave(&sk->lock, flags);
 	sk->accept = true;
@@ -520,11 +255,8 @@ dotry:
 	sk->completed_inurb = sk->inurb[USB_STREAM_NURBS - 1];
 	sk->completed_outurb = sk->outurb[USB_STREAM_NURBS - 1];
 
-	s->insize_done = 0;
-	s->idle_insize = 0;
-	s->idle_outsize = 0;
-	s->sync_packet = -1;
-	s->inpacket_head = -1;
+	sk->sync_bytes = 0;
+	sk->out_phase = 0;
 	sk->input_done = 0;
 	sk->output_done = 0;
 	sk->next_pair = 0;
@@ -580,9 +312,9 @@ check_retry:
 		return -EFAULT;
 	}
 
-	wait_event_timeout(sk->sleep, READ_ONCE(s->state) == usb_stream_ready ||
-			   READ_ONCE(s->state) == usb_stream_xrun, msecs_to_jiffies(3000));
-	return READ_ONCE(s->state) == usb_stream_ready ? 0 : -EIO;
+	wait_event_timeout(sk->sleep, READ_ONCE(sk->state) == usb_stream_ready ||
+			   READ_ONCE(sk->state) == usb_stream_xrun, msecs_to_jiffies(3000));
+	return READ_ONCE(sk->state) == usb_stream_ready ? 0 : -EIO;
 }
 
 
@@ -594,7 +326,7 @@ void usb_stream_stop(struct usb_stream_kernel *sk)
 
 	unsigned long flags;
 
-	if (!sk->s)
+	if (!sk->inurb[0])
 		return;
 	spin_lock_irqsave(&sk->lock, flags);
 	sk->accept = false;
@@ -603,6 +335,6 @@ void usb_stream_stop(struct usb_stream_kernel *sk)
 		usb_kill_urb(sk->inurb[u]);
 		usb_kill_urb(sk->outurb[u]);
 	}
-	sk->s->state = usb_stream_stopped;
+	sk->state = usb_stream_stopped;
 	msleep(400);
 }

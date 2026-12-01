@@ -2,20 +2,18 @@
 #ifndef __USB_STREAM_H
 #define __USB_STREAM_H
 
-#include <uapi/sound/usb_stream.h>
+enum us122_stream_state { usb_stream_stopped, usb_stream_ready, usb_stream_xrun };
 
 #define USB_STREAM_NURBS 4
-#define USB_STREAM_URBDEPTH 4
 
 struct usb_stream_kernel {
-	struct usb_stream *s;
+	enum us122_stream_state state;
+	unsigned int sample_rate, frame_size, sync_bytes;
 	spinlock_t lock;
 	bool accept;
 	void (*transfer)(struct usb_stream_kernel *, struct urb *, struct urb *);
 	void (*xrun)(struct usb_stream_kernel *);
 	struct usb_device *dev;
-
-	void *write_page;
 
 	unsigned int n_o_ps;
 
@@ -32,18 +30,10 @@ struct usb_stream_kernel {
 	wait_queue_head_t sleep;
 
 	unsigned int out_phase;
-	unsigned int out_phase_peeked;
-	unsigned int freqn;
 };
 
-struct usb_stream *usb_stream_new(struct usb_stream_kernel *sk,
-				  struct usb_device *dev,
-				  unsigned int in_endpoint,
-				  unsigned int out_endpoint,
-				  unsigned int sample_rate,
-				  unsigned int use_packsize,
-				  unsigned int period_frames,
-				  unsigned int frame_size);
+int usb_stream_new(struct usb_stream_kernel *sk, unsigned int rate,
+		   unsigned int maxpacket, unsigned int period_frames, unsigned int frame_size);
 void usb_stream_free(struct usb_stream_kernel *sk);
 int usb_stream_start(struct usb_stream_kernel *sk);
 void usb_stream_stop(struct usb_stream_kernel *sk);
