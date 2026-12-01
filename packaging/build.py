@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 FILES = {
     "usr/bin/us122mkii": ("src/us122mkii.py", 0o755),
     "usr/bin/us122mkii-test": ("src/test_device.py", 0o755),
@@ -16,6 +16,7 @@ FILES = {
     "usr/lib/systemd/system/us122mkii@.service": ("linux/us122mkii@.service", 0o644),
     "usr/share/doc/tascam-us122mkii/copyright": ("LICENSE", 0o644),
     "usr/share/doc/tascam-us122mkii/README.md": ("README.md", 0o644),
+    "usr/share/doc/tascam-us122mkii/docs/protocolo.md": ("docs/protocolo.md", 0o644),
 }
 
 
@@ -42,24 +43,35 @@ def tarball(files):
     return compressed.getvalue()
 
 
-def build(destination):
-    control = f"""Package: tascam-us122mkii
+def build(destination, native):
+    package = "tascam-us122mkii-dkms" if native else "tascam-us122mkii"
+    dependencies = (f"dkms, tascam-us122mkii (= {VERSION})" if native else
+                    "python3 (>= 3.8), kmod, alsa-utils, libasound2-plugins")
+    control = f"""Package: {package}
 Version: {VERSION}
 Architecture: all
 Maintainer: aboymood-og <aboymood-og@users.noreply.github.com>
 Section: sound
 Priority: optional
-Depends: python3 (>= 3.8), kmod, alsa-utils, libasound2-plugins
+Depends: {dependencies}
 Description: TASCAM US-122MKII duplex audio and MIDI for ALSA
- Select the kernel US-122L transport for USB 0644:8021, expose an ALSA
- duplex PCM, and test audio and MIDI. Requires CONFIG_SND_USB_US122L.
+ Kernel transport and tools for USB 0644:8021.
 """
     hook = b"#!/bin/sh\nset -e\nif [ -d /run/systemd/system ]; then systemctl daemon-reload; fi\nif [ -S /run/udev/control ]; then udevadm control --reload; fi\n"
-    ctrl = tarball([("control", control.encode(), 0o644), ("postinst", hook, 0o755),
-                    ("postrm", hook, 0o755),
-                    ("conffiles", b"/etc/alsa/conf.d/71-us122mkii.conf\n", 0o644)])
+    files = FILES
+    scripts = [("postinst", hook, 0o755), ("postrm", hook, 0o755),
+               ("conffiles", b"/etc/alsa/conf.d/71-us122mkii.conf\n", 0o644)]
+    if native:
+        sources = ("dkms.conf", "Makefile", "us122mkii.c", "us122mkii.h",
+                   "midi.c", "usb_stream.c", "usb_stream.h")
+        files = {f"usr/src/tascam-us122mkii-{VERSION}/{s}": ("kernel/" + s, 0o644)
+                 for s in sources}
+        files["usr/share/doc/tascam-us122mkii-dkms/copyright"] = ("LICENSE", 0o644)
+        scripts = [(s, (ROOT / "packaging" / ("dkms." + s)).read_text().encode(), 0o755)
+                   for s in ("postinst", "prerm")]
+    ctrl = tarball([("control", control.encode(), 0o644), *scripts])
     data = tarball((name, (ROOT / src).read_bytes().replace(b"\r\n", b"\n"), mode)
-                   for name, (src, mode) in FILES.items())
+                   for name, (src, mode) in files.items())
     with destination.open("wb") as archive:
         archive.write(b"!<arch>\n")
         for name, content in [("debian-binary", b"2.0\n"), ("control.tar.gz", ctrl),
@@ -72,6 +84,8 @@ Description: TASCAM US-122MKII duplex audio and MIDI for ALSA
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("output", nargs="?", type=Path,
-                        default=Path(f"tascam-us122mkii_{VERSION}_all.deb"))
-    build(parser.parse_args().output)
+    parser.add_argument("output_directory", nargs="?", type=Path, default=Path("dist"))
+    output = parser.parse_args().output_directory
+    output.mkdir(exist_ok=True, parents=True)
+    for native, name in ((False, "tascam-us122mkii"), (True, "tascam-us122mkii-dkms")):
+        build(output / f"{name}_{VERSION}_all.deb", native)

@@ -1,17 +1,18 @@
 # TASCAM US-122MKII en Linux
 
-Paquete experimental de audio estéreo dúplex y MIDI IN/OUT para la TASCAM **US-122MKII** (`0644:8021`). Utiliza el módulo ALSA `snd-usb-us122l` incluido en Linux y el complemento PCM `usb_stream`. El instalador configura la selección del controlador para esta interfaz y entrega pruebas de ida y vuelta. La validación con hardware físico sigue pendiente. [Protocolo y fuentes](docs/protocolo.md)
+Controlador experimental para la TASCAM **US-122MKII** (`0644:8021`). El módulo nativo `snd-usb-tascam122` registra reproducción y captura ALSA estéreo de 24 bits y un puerto MIDI en cada dirección. El programa de instalación permite seleccionar también el transporte `snd-usb-us122l` del kernel. Falta validar el comportamiento con una unidad física. [Protocolo y fuentes](docs/protocolo.md)
 
 ## Instalación en Debian o Ubuntu
 
-Descarga el [paquete instalable](dist/tascam-us122mkii_0.1.0_all.deb) y abre una terminal en la carpeta de descarga. Comprueba primero que el kernel de tu distribución incluye el módulo:
+Descarga [las herramientas de la versión 0.2.0](dist/tascam-us122mkii_0.2.0_all.deb) y [el controlador DKMS 0.2.0](dist/tascam-us122mkii-dkms_0.2.0_all.deb). Desde la carpeta de descarga:
 
 ```sh
-modinfo snd-usb-us122l
-sudo apt install ./tascam-us122mkii_0.1.0_all.deb
+sudo apt install "linux-headers-$(uname -r)" ./tascam-us122mkii_0.2.0_all.deb ./tascam-us122mkii-dkms_0.2.0_all.deb
+dkms status -m tascam-us122mkii
+modinfo snd-usb-tascam122
 ```
 
-Si `modinfo` falla, consulta si el kernel tiene `CONFIG_SND_USB_US122L=y` (integrado) o `=m` (módulo). En Ubuntu, algunos kernels distribuyen módulos de sonido en `linux-modules-extra-$(uname -r)`. Necesitas un kernel con esta opción habilitada y los módulos de esa misma versión.
+DKMS compila el módulo para el kernel instalado. Si usas Secure Boot y Linux indica que rechazó la clave al cargarlo, completa la inscripción de la clave de DKMS mediante el procedimiento de tu distribución.
 
 Conecta la US-122MKII después de instalar. Con udev y systemd la selección es automática. Si la tarjeta ya estaba conectada, cierra las aplicaciones que la usan y ejecuta:
 
@@ -30,7 +31,7 @@ Para JACK, selecciona ALSA, usa como dispositivo el valor que imprime `us122mkii
 jackd -d alsa -d "$(us122mkii pcm)" -r 48000 -p 256 -n 2
 ```
 
-La ruta de audio usa el dispositivo hwdep de ALSA. `aplay -l` enumera los PCM del kernel; utiliza el nombre devuelto por `us122mkii pcm` para abrir este PCM de usuario. El puerto MIDI aparece en `amidi -l` y `us122mkii midi` imprime su dirección. Los mandos físicos de ganancia, monitorización directa, alimentación phantom y volumen se ajustan en la interfaz.
+Con el módulo nativo, `aplay -l` y `arecord -l` deben mostrar la tarjeta y el escritorio puede abrir el PCM mediante PipeWire. Para contrastar un problema con el controlador incluido en Linux, ejecuta `sudo us122mkii activate --backend stock`; requiere `snd-usb-us122l` y expone el PCM de usuario `us122mkii:CARD=N`. Para regresar al módulo de este proyecto usa `sudo us122mkii activate --backend native`. El puerto MIDI aparece en `amidi -l` y `us122mkii midi` imprime su dirección. Los mandos físicos de ganancia, monitorización directa, alimentación phantom y volumen se ajustan en la interfaz.
 
 ## Pruebas con cables
 
@@ -45,7 +46,7 @@ Para MIDI, conecta MIDI OUT a MIDI IN con un cable DIN de cinco pines y ejecuta 
 ## Desinstalación y construcción
 
 ```sh
-sudo apt purge tascam-us122mkii
+sudo apt purge tascam-us122mkii-dkms tascam-us122mkii
 ```
 
-Desconecta y vuelve a conectar la tarjeta para recuperar la selección habitual del kernel. Para construir el mismo instalador desde las fuentes, ejecuta `python3 packaging/build.py` en la raíz del repositorio. La carpeta Windows del fabricante queda fuera del paquete.
+Desconecta y vuelve a conectar la tarjeta para recuperar la selección habitual del kernel. Para construir ambos paquetes en `dist/` desde las fuentes, ejecuta `python3 packaging/build.py` en la raíz del repositorio. La carpeta Windows del fabricante queda fuera del paquete.

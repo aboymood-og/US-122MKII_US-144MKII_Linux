@@ -17,20 +17,33 @@ jobs:
         run: apt-get update -qq && apt-get install -y python3
       - name: Exercise binding and loopback validation
         run: python3 -m unittest discover -s tests
-      - name: Install and remove the Debian package
+      - name: Install both packages, build the module and verify removal
         shell: bash
         run: |
           set -euo pipefail
-          python3 packaging/build.py test.deb
-          dpkg-deb --info test.deb
-          dpkg-deb -x test.deb rebuilt
-          dpkg-deb -x dist/tascam-us122mkii_0.1.0_all.deb distributed
-          diff -r rebuilt distributed
-          apt-get install -y ./dist/tascam-us122mkii_0.1.0_all.deb
+          python3 packaging/build.py rebuilt
+          mkdir -p check/build check/dist
+          for package in rebuilt/*.deb; do
+            leaf=$(basename "$package")
+            dpkg-deb -R "$package" "check/build/$leaf"
+            dpkg-deb -R "dist/$leaf" "check/dist/$leaf"
+          done
+          diff -r check/build check/dist
+          headers=linux-headers-amd64
+          if grep -q '^ID=ubuntu$' /etc/os-release; then headers=linux-headers-generic; fi
+          apt-get install -y --no-install-recommends "$headers" ./dist/*_0.2.0_all.deb
+          kernel=$(ls /lib/modules | sort -V | tail -1)
+          dkms install -m tascam-us122mkii -v 0.2.0 -k "$kernel"
+          modinfo -k "$kernel" -F alias snd-usb-tascam122 | grep -i 'v0644p8021'
           us122mkii --help
           us122mkii-test --help
           aplay -L >/dev/null
           test -f /etc/alsa/conf.d/71-us122mkii.conf
           find /usr/lib -name libasound_module_pcm_usb_stream.so | grep -q .
-          dpkg --purge tascam-us122mkii
+          dpkg --purge tascam-us122mkii-dkms tascam-us122mkii
           test ! -e /usr/bin/us122mkii
+          test ! -d /var/lib/dkms/tascam-us122mkii/0.2.0
+          if modinfo -k "$kernel" snd-usb-tascam122; then exit 1; fi
+      - name: Show compiler diagnostics on failure
+        if: failure()
+        run: find /var/lib/dkms -name make.log -exec tail -100 {} \; || true

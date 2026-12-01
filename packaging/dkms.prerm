@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    remove|upgrade|deconfigure)
+        if [ -d /var/lib/dkms/tascam-us122mkii/0.2.0 ]; then
+            dkms remove -m tascam-us122mkii -v 0.2.0 --all
+        fi
+        ;;
+esac

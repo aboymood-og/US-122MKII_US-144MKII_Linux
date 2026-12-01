@@ -11,6 +11,7 @@ import sys
 
 USB = Path("/sys/bus/usb")
 DRIVER = "snd-usb-us122l"
+NATIVE = "snd-usb-tascam122"
 GENERIC = "snd-usb-audio"
 
 
@@ -62,16 +63,25 @@ def endpoints(device):
 
 def card_number(device):
     audio = interfaces(device)[1]
-    if owner(audio) != DRIVER:
+    driver = owner(audio)
+    if driver not in (DRIVER, NATIVE):
         raise RuntimeError("El transporte dúplex no está activo. Ejecuta sudo us122mkii activate.")
     cards = sorted((audio / "sound").glob("card[0-9]*"))
     if len(cards) != 1:
         raise RuntimeError(f"ALSA no registró una sola tarjeta bajo {audio}.")
     number = int(cards[0].name[4:])
-    for node in (f"hwC{number}D0", f"midiC{number}D0"):
+    audio_nodes = ([f"pcmC{number}D0p", f"pcmC{number}D0c"] if driver == NATIVE
+                   else [f"hwC{number}D0"])
+    for node in [*audio_nodes, f"midiC{number}D0"]:
         if not Path("/dev/snd", node).exists():
             raise RuntimeError(f"Falta /dev/snd/{node}. Revisa el registro del kernel.")
     return number
+
+
+def pcm_name(dev, number):
+    if owner(interfaces(dev)[1]) == NATIVE:
+        return f"hw:{number},0"
+    return f"us122mkii:CARD={number}"
 
 
 def bind(interface, driver, action):
@@ -81,7 +91,7 @@ def bind(interface, driver, action):
 
 def switch(paths, target, verify, get_owner=owner, write=bind):
     previous = [get_owner(p) for p in paths]
-    if any(driver not in (None, DRIVER, GENERIC) for driver in previous):
+    if any(driver not in (None, DRIVER, GENERIC, NATIVE) for driver in previous):
         raise RuntimeError(f"Un controlador distinto tiene la interfaz: {previous}")
     try:
         for p in paths:
@@ -117,6 +127,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["status", "activate", "pcm", "midi"])
     parser.add_argument("--device", help="Puerto USB, por ejemplo 1-2.3")
+    parser.add_argument("--backend", choices=["native", "stock"], help="Transporte para activate")
     args = parser.parse_args()
     if args.action == "status":
         found = devices()
@@ -133,7 +144,7 @@ def main():
                 print(endpoint)
             try:
                 number = card_number(dev)
-                print(f"PCM us122mkii:CARD={number}  MIDI hw:{number},0")
+                print(f"PCM {pcm_name(dev, number)}  MIDI hw:{number},0")
             except RuntimeError as err:
                 print(err)
         return 0
@@ -144,10 +155,16 @@ def main():
             raise RuntimeError("La selección del controlador requiere sudo.")
         with Path(f"/run/us122mkii-{dev.name}.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            subprocess.run(["modprobe", DRIVER], check=True)
-            switch(interfaces(dev), DRIVER, lambda: card_number(dev))
+            backend = args.backend
+            if backend is None:
+                installed = subprocess.run(["modinfo", NATIVE], stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL).returncode == 0
+                backend = "native" if installed else "stock"
+            target = NATIVE if backend == "native" else DRIVER
+            subprocess.run(["modprobe", target], check=True)
+            switch(interfaces(dev), target, lambda: card_number(dev))
     number = card_number(dev)
-    print(f"hw:{number},0" if args.action == "midi" else f"us122mkii:CARD={number}")
+    print(f"hw:{number},0" if args.action == "midi" else pcm_name(dev, number))
     return 0
 
 
