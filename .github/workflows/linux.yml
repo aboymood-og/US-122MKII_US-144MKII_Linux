@@ -40,6 +40,10 @@ jobs:
           aplay -L >/dev/null
           test -f /etc/alsa/conf.d/71-us122mkii.conf
           find /usr/lib -name libasound_module_pcm_usb_stream.so | grep -q .
+          if grep -q '^VERSION_CODENAME=trixie$' /etc/os-release; then
+            apt-get install -y --no-install-recommends "linux-image-$kernel" qemu-system-x86 busybox-static cpio zstd xz-utils
+            bash tests/boot-module.sh "$kernel"
+          fi
           dpkg --purge tascam-us122mkii-dkms tascam-us122mkii
           test ! -e /usr/bin/us122mkii
           test ! -d /var/lib/dkms/tascam-us122mkii/0.2.0

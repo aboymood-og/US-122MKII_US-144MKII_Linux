@@ -387,7 +387,7 @@ static const struct usb_device_id ids[] = {
 	{ USB_DEVICE(0x0644, 0x8021) }, {}
 };
 MODULE_DEVICE_TABLE(usb, ids);
-static struct usb_driver driver = {
+static struct usb_driver us122_driver = {
 	.name = "snd-usb-tascam122",
 	.id_table = ids,
 	.probe = probe,
@@ -396,6 +396,6 @@ static struct usb_driver driver = {
 	.resume = resume,
 	.reset_resume = resume,
 };
-module_usb_driver(driver);
+module_usb_driver(us122_driver);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("TASCAM US-122MKII stereo duplex PCM and MIDI");
